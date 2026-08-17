@@ -1,0 +1,392 @@
+---
+title: "COVID-19 Data Analysis"
+author: "Colton"
+date: "2026-08-11"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Introduction
+I wanted to answer two basic questions:
+
+1. Did the relationship between COVID cases and COVID deaths stay the same over the course of the
+   pandemic?
+2. Did some US states end up with far more deaths per person than others?
+
+## Step 1: Import and Clean the Data
+
+```{r libraries}
+library(tidyverse)
+library(lubridate)
+```
+
+### Import
+
+The files are read straight from GitHub so the project can be reproduced by anyone. Note that these
+are the `raw.githubusercontent.com` links, not the regular GitHub page links, because the regular
+links return a web page instead of a CSV file.
+
+```{r import}
+url_in <- paste0("https://raw.githubusercontent.com/CSSEGISandData/COVID-19/",
+                 "master/csse_covid_19_data/csse_covid_19_time_series/")
+
+us_cases_raw     <- read_csv(paste0(url_in, "time_series_covid19_confirmed_US.csv"))
+us_deaths_raw    <- read_csv(paste0(url_in, "time_series_covid19_deaths_US.csv"))
+global_cases_raw <- read_csv(paste0(url_in, "time_series_covid19_confirmed_global.csv"))
+global_deaths_raw<- read_csv(paste0(url_in, "time_series_covid19_deaths_global.csv"))
+recovered_raw    <- read_csv(paste0(url_in, "time_series_covid19_recovered_global.csv"))
+```
+
+### Look at the raw data
+
+```{r raw-look}
+dim(us_cases_raw)
+dim(global_cases_raw)
+us_cases_raw[1:5, 1:14]
+```
+
+These files are in a wide format. Every row is a place, and every date gets its own column, so
+there are over 1,100 columns. The numbers are cumulative totals, not new cases per day.
+
+
+### Dropping the recovered file
+
+I checked the recovered file before using it and found that it stopped being maintained. The world
+total goes to zero in August 2021 and stays there for the remaining year and a half of the file.
+
+```{r recovered-check}
+recovered_raw %>%
+  pivot_longer(cols = -(1:4), names_to = "date", values_to = "recovered") %>%
+  mutate(date = mdy(date)) %>%
+  group_by(date) %>%
+  summarize(world_recovered = sum(recovered, na.rm = TRUE)) %>%
+  filter(date %in% as.Date(c("2021-08-03", "2021-08-04", "2021-08-05",
+                             "2022-01-01", "2023-03-09")))
+```
+
+Since the values are zero for the last part of the file, using this data would make it look like
+recoveries stopped happening, which is not true. **I dropped this file and did not use it.**
+
+### Tidy the US data and join it together
+
+The cases file and the deaths file are separate, so I reshaped each one and then joined them on
+place and date. The deaths file also has a `Population` column, which the cases file does not have,
+and I need that later to compare states fairly.
+
+```{r tidy-us}
+us_cases <- us_cases_raw %>%
+  select(-UID, -iso2, -iso3, -code3, -FIPS, -Admin2,
+         -Country_Region, -Lat, -Long_, -Combined_Key) %>%
+  pivot_longer(cols = -Province_State,
+               names_to = "date", values_to = "cases")
+
+us_deaths <- us_deaths_raw %>%
+  select(-UID, -iso2, -iso3, -code3, -FIPS, -Admin2,
+         -Country_Region, -Lat, -Long_, -Combined_Key) %>%
+  pivot_longer(cols = -c(Province_State, Population),
+               names_to = "date", values_to = "deaths")
+
+head(us_cases)
+```
+
+### Roll the counties up to states
+
+The US files are broken out by county, which is more detail than I need for this project. I grouped
+each file up to the state level before doing anything else. This also makes the tables much smaller
+and faster to work with, since the county files have over 3,000 rows for each of the 1,143 dates.
+
+```{r us-states}
+us_cases_state <- us_cases %>%
+  group_by(Province_State, date) %>%
+  summarize(cases = sum(cases), .groups = "drop")
+
+us_deaths_state <- us_deaths %>%
+  group_by(Province_State, date) %>%
+  summarize(deaths = sum(deaths),
+            population = sum(Population),
+            .groups = "drop")
+
+nrow(us_cases_state)
+```
+
+### Join the two files and fix the data types
+
+The cases and deaths files are separate, so I joined them on state and date. The deaths file also
+has a `Population` column that the cases file does not have, and I need that later to compare
+states fairly.
+
+The original column names have inconsistent capitalization and underscores, so I gave them simpler
+names. I also changed the date column to a real date type.
+
+```{r clean-us}
+us_by_state <- us_cases_state %>%
+  full_join(us_deaths_state, by = c("Province_State", "date")) %>%
+  rename(state = Province_State) %>%
+  mutate(date = mdy(date))
+
+glimpse(us_by_state)
+```
+
+### Remove rows I cannot use
+
+Two rows in this data are cruise ships (`Diamond Princess` and `Grand Princess`). They have a
+population of zero, which would cause a divide-by-zero error when I calculate deaths per person.
+I removed them. I also removed any rows with zero cases, since those are just the empty days before
+the virus reached that state.
+
+```{r filter-us}
+us_by_state <- us_by_state %>%
+  filter(population > 0, cases > 0)
+
+nrow(us_by_state)
+```
+
+### Tidy the global data
+
+I did the same reshaping for the two global files and joined them together.
+
+```{r tidy-global}
+global_cases <- global_cases_raw %>%
+  select(-Lat, -Long) %>%
+  rename(country = `Country/Region`) %>%
+  pivot_longer(cols = -c(`Province/State`, country),
+               names_to = "date", values_to = "cases") %>%
+  group_by(country, date) %>%
+  summarize(cases = sum(cases), .groups = "drop")
+
+global_deaths <- global_deaths_raw %>%
+  select(-Lat, -Long) %>%
+  rename(country = `Country/Region`) %>%
+  pivot_longer(cols = -c(`Province/State`, country),
+               names_to = "date", values_to = "deaths") %>%
+  group_by(country, date) %>%
+  summarize(deaths = sum(deaths), .groups = "drop")
+
+global <- global_cases %>%
+  full_join(global_deaths, by = c("country", "date")) %>%
+  mutate(date = mdy(date)) %>%
+  filter(cases > 0)
+
+head(global)
+```
+
+A few countries (Canada, Australia, China, and the UK) report their numbers broken out by province
+or territory instead of as one national number. Since I only care about country totals here, I
+added those rows together in the same step.
+
+### Summary of the clean data
+
+```{r summary}
+summary(us_by_state)
+```
+
+```{r summary-global}
+summary(global)
+```
+
+### Check for missing data
+
+```{r missing-check}
+colSums(is.na(us_by_state))
+colSums(is.na(global))
+```
+
+Neither table has missing values left in the columns I plan to use.
+
+One more thing I noticed is that some days have a **negative** number of new cases. This happens
+because health departments sometimes corrected their totals downward after finding duplicates. I
+handled this by setting any negative daily change to zero rather than deleting the row, since the
+cumulative totals on either side of the correction are still good.
+
+
+### Visualization 1: New US cases and deaths each month
+
+The files hold running totals, so I subtracted each day from the day before to get new cases and
+new deaths, then added those up by month.
+
+```{r monthly-data}
+us_monthly <- us_by_state %>%
+  group_by(date) %>%
+  summarize(cases = sum(cases), deaths = sum(deaths), .groups = "drop") %>%
+  mutate(new_cases  = cases - lag(cases),
+         new_deaths = deaths - lag(deaths)) %>%
+  mutate(new_cases  = ifelse(new_cases  < 0, 0, new_cases),
+         new_deaths = ifelse(new_deaths < 0, 0, new_deaths)) %>%
+  mutate(month = floor_date(date, "month")) %>%
+  group_by(month) %>%
+  summarize(new_cases = sum(new_cases, na.rm = TRUE),
+            new_deaths = sum(new_deaths, na.rm = TRUE),
+            .groups = "drop")
+
+head(us_monthly)
+```
+
+```{r viz-monthly}
+us_monthly %>%
+  pivot_longer(c(new_cases, new_deaths),
+               names_to = "measure", values_to = "count") %>%
+  mutate(measure = ifelse(measure == "new_cases", "New cases", "New deaths")) %>%
+  ggplot(aes(x = month, y = count, fill = measure)) +
+  geom_col() +
+  facet_wrap(~ measure, ncol = 1, scales = "free_y") +
+  labs(title = "New COVID-19 Cases and Deaths in the US by Month",
+       subtitle = "January 2020 through March 2023",
+       x = NULL, y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r monthly-table}
+us_monthly %>%
+  arrange(desc(new_cases)) %>%
+  head(5)
+```
+
+**Analysis:** The two panels do not have the same shape, which is the interesting part.
+
+January 2022 was by far the largest month for cases, with about 20 million new cases. That is more
+than three times the previous record month. But that same month had about 63,000 deaths, which is
+*fewer* than January 2021 had, and January 2021 only had about 6 million cases. April 2020 is even
+more extreme in the other direction: it had fewer than 1 million cases but over 61,000 deaths.
+
+So the number of deaths you would expect from a given number of cases changed a lot over the
+pandemic. Early on, a case was much more likely to end in a death than it was later.
+
+**This raises a question:** why did that relationship change? There are at least three possible
+explanations and this dataset cannot separate them:
+
+- Testing was very limited in early 2020, so many mild cases were never counted at all. That would
+  make the early case counts too low rather than the early deaths too high.
+- Vaccines became widely available during 2021.
+- The Omicron variant that caused the January 2022 spike may simply have been less severe.
+
+All three would produce the pattern in this chart, and I cannot tell them apart without testing
+rate data and vaccination data that are not in these files.
+
+The global data shows the same problem from a different angle. If I take the countries with the
+most reported cases and divide deaths by cases, the results are very far apart:
+
+```{r global-compare}
+global %>%
+  group_by(country) %>%
+  summarize(cases = max(cases), deaths = max(deaths), .groups = "drop") %>%
+  slice_max(cases, n = 10) %>%
+  mutate(percent_of_cases_that_died = round(100 * deaths / cases, 2)) %>%
+  arrange(desc(percent_of_cases_that_died))
+```
+
+Brazil comes out around 1.9% while South Korea comes out around 0.1%, which is close to a
+twentyfold difference. I do not believe COVID was actually twenty times deadlier in Brazil. A much
+more likely explanation is that South Korea tested far more people, so it caught many more mild
+cases, which makes the bottom of that fraction much bigger. This is a good reminder that a "death
+rate" calculated from reported cases is really measuring testing as much as it is measuring the
+disease.
+
+### Visualization 2: Deaths per thousand people by state
+
+Comparing raw death counts between states is not fair, because California has far more people than
+Vermont. Using the `Population` column from the deaths file, I calculated deaths per thousand
+people instead.
+
+```{r state-totals}
+state_totals <- us_by_state %>%
+  group_by(state) %>%
+  summarize(cases = max(cases),
+            deaths = max(deaths),
+            population = max(population),
+            .groups = "drop") %>%
+  mutate(cases_per_thousand  = 1000 * cases / population,
+         deaths_per_thousand = 1000 * deaths / population)
+
+state_totals %>%
+  arrange(desc(deaths_per_thousand)) %>%
+  head(10)
+
+state_totals %>%
+  arrange(deaths_per_thousand) %>%
+  head(10)
+```
+
+```{r viz-states, fig.height=9}
+state_totals %>%
+  ggplot(aes(x = deaths_per_thousand, y = reorder(state, deaths_per_thousand))) +
+  geom_col(fill = "firebrick") +
+  labs(title = "COVID-19 Deaths per Thousand People by State",
+       subtitle = "Total through March 2023",
+       x = "Deaths per thousand people", y = NULL) +
+  theme_minimal()
+```
+
+**Analysis:** There is a big gap between the top and the bottom of this chart. Arizona, Oklahoma,
+and Mississippi are all around 4.5 deaths per thousand people, while Vermont and Utah are under
+1.7. That is roughly a threefold difference between states in the same country.
+
+I expected that states with more deaths per person would simply be the states with more cases per
+person, but that is not what the numbers show:
+
+```{r cases-vs-deaths}
+state_totals %>%
+  summarize(correlation = cor(cases_per_thousand, deaths_per_thousand))
+
+state_totals %>%
+  filter(state %in% c("Utah", "Arizona", "Vermont", "Mississippi", "Alaska")) %>%
+  select(state, cases_per_thousand, deaths_per_thousand)
+```
+
+The correlation is only moderate. Utah is the clearest example: it had a slightly
+**above average** number of cases per person, but one of the lowest death rates in the country.
+Alaska is similar. So catching COVID was about as common in Utah as anywhere else, but dying from
+it was much less common.
+
+**This raises a question:** what makes a state's death rate low when its case rate is not low? The
+most likely explanation is the age of the population, since COVID was far more dangerous for older
+people, and Utah has the youngest median age of any state. But there is no age column anywhere in
+this data, so I would need Census data to check that idea.
+
+## Step 3: Conclusion and Bias
+
+### Conclusion
+
+This project looked at three years of global COVID-19 data and found two things.
+
+First, the link between cases and deaths did not stay constant. The single biggest month for cases
+in the US, January 2022, produced fewer deaths than a month a year earlier that had less than a
+third as many cases. Any statement about how deadly COVID was depends heavily on which part of the
+pandemic is being described.
+
+Second, US states ended up with very different outcomes. Deaths per thousand people varied by about
+three times from the worst state to the best, and this was not simply a matter of which states had
+more infections. Utah in particular had an average case rate and a very low death rate.
+
+Neither finding explains itself. Both point clearly at variables that are not in this dataset,
+which I think is the honest conclusion to draw from it.
+
+### Sources of bias
+
+**A case only counts if someone got tested.** This is the largest problem with the data. Testing
+was almost unavailable in early 2020, became widespread later, and then dropped off again when
+at-home tests became common, because home test results were never reported to anyone. This means
+the case counts are not measuring the same thing in 2020, 2021, and 2023, even though they sit in
+the same column of the same file.
+
+**Deaths are counted more consistently than cases, but not perfectly.** States differed in whether
+they counted a death as a COVID death when the person had other conditions, and some states
+revised their totals months later.
+
+**Countries and states are not equally able to report.** Wealthier places with stronger health
+systems can count cases and deaths more completely. This means a country reporting low numbers may
+have had less disease, or may have had less capacity to measure it. The two look identical in this
+data. For that reason I kept my state and country comparisons descriptive and did not claim that
+any state handled the pandemic better than another.
+
+**Comparing raw counts is misleading.** Bigger places have more of everything. I addressed this
+directly by dividing by population for the state comparison, but I could not do the same for the
+country comparison because the global files have no population column.
+
+**The data ends before the pandemic did.** JHU stopped updating these files on March 9, 2023, so
+anything after that date is simply absent rather than zero.
